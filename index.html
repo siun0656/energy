@@ -368,6 +368,20 @@ async function copyText(t) { try { await navigator.clipboard.writeText(t); toast
    데이터 계층 — Firebase (실제) / localStorage (?demo 미리보기)
    ===================================================================== */
 /* Firestore는 배열 안의 배열을 저장할 수 없어 자동 변환 (표 칸 등) */
+function toREST(v) {
+  if (v === null || v === undefined) return { nullValue: null }; if (typeof v === 'boolean') return { booleanValue: v }; if (typeof v === 'string') return { stringValue: v };
+  if (typeof v === 'number') return Number.isSafeInteger(v) ? { integerValue: String(v) } : { doubleValue: v };
+  if (Array.isArray(v)) return { arrayValue: { values: v.map(toREST) } };
+  const fields = {}; for (const k in v) fields[k] = toREST(v[k]); return { mapValue: { fields } };
+}
+function fromREST(x) {
+  if ('integerValue' in x) return Number(x.integerValue); if ('doubleValue' in x) return Number(x.doubleValue); if ('stringValue' in x) return x.stringValue; if ('booleanValue' in x) return x.booleanValue; if ('timestampValue' in x) return x.timestampValue;
+  if ('arrayValue' in x) return (x.arrayValue.values || []).map(fromREST); if ('mapValue' in x) { const o = {}; for (const k in x.mapValue.fields || {}) o[k] = fromREST(x.mapValue.fields[k]); return o; } return null;
+}
+function leafPaths(o, pre = '') { // merge 저장: 바꾼 칸만 (SDK의 merge와 같은 방식)
+  const q = k => /^[A-Za-z_][A-Za-z_0-9]*$/.test(k) ? k : '`' + k.replace(/\\/g, '\\\\').replace(/`/g, '\\`') + '`'; const out = [];
+  for (const k in o) { const v = o[k], p = pre + q(k); if (v && typeof v === 'object' && !Array.isArray(v) && Object.keys(v).length) out.push(...leafPaths(v, p + '.')); else out.push(p); } return out;
+}
 function encFS(v) { if (Array.isArray(v)) { const items = v.map(encFS); return v.some(Array.isArray) ? { __nested: items.map((x, i) => Array.isArray(v[i]) ? { __arr: x } : x) } : items; } if (v && typeof v === 'object') { const o = {}; for (const k in v) o[k] = encFS(v[k]); return o; } return v; }
 function decFS(v) { if (Array.isArray(v)) return v.map(decFS); if (v && typeof v === 'object') { if ('__nested' in v) return v.__nested.map(x => (x && typeof x === 'object' && '__arr' in x) ? decFS(x.__arr) : decFS(x)); if ('__arr' in v) return decFS(v.__arr); const o = {}; for (const k in v) o[k] = decFS(v[k]); return o; } return v; }
 const DB = (() => {
@@ -396,16 +410,22 @@ const DB = (() => {
     uid() { return DEMO ? lsGet('sci_demo_uid') : F?.auth.currentUser?.uid; },
     async get(path) {
       if (DEMO) { const d = demo.data[path]; return d ? { id: path.split('/').pop(), ...clone(d) } : null; }
-      const s = await F.fsM.getDoc(F.fsM.doc(F.db, path)); return s.exists() ? { id: s.id, ...decFS(s.data()) } : null;
+      return this.orRest(F.fsM.getDoc(F.fsM.doc(F.db, path)).then(s => s.exists() ? { id: s.id, ...decFS(s.data()) } : null), () => this.serverGet(path));
     },
     async list(path) {
       if (DEMO) { const pre = path + '/'; return Object.keys(demo.data).filter(k => k.startsWith(pre) && !k.slice(pre.length).includes('/')).map(k => ({ id: k.slice(pre.length), ...clone(demo.data[k]) })); }
-      const s = await F.fsM.getDocs(F.fsM.collection(F.db, path)); return s.docs.map(d => ({ id: d.id, ...decFS(d.data()) }));
+      return this.orRest(F.fsM.getDocs(F.fsM.collection(F.db, path)).then(s => s.docs.map(d => ({ id: d.id, ...decFS(d.data()) }))), () => this.serverList(path));
     },
     async set(path, data, merge = true) {
       data = JSON.parse(JSON.stringify(data));
       if (DEMO) { demo.data[path] = merge ? deepMerge(demo.data[path] || {}, data) : data; demo.save(); return; }
-      await F.fsM.setDoc(F.fsM.doc(F.db, path), encFS(data), { merge });
+      const sdk = F.fsM.setDoc(F.fsM.doc(F.db, path), encFS(data), { merge }), seq = (this._seq = (this._seq || 0) + 1), keys = leafPaths(data);
+      (this._last = this._last || new Map()).set(path, { seq, keys });
+      let acked = false; const ok = sdk.then(() => { acked = true; }, e => { acked = true; throw e; });
+      // 12초 안에 서버에 닿지 않으면(대기열이 밀린 경우) 같은 내용을 직접 저장해요. 그사이 더 새 내용이 저장되면 건너뛰어요.
+      const spare = sleep(12000).then(async () => { if (acked) return; const l = this._last.get(path); if (l.seq !== seq && keys.every(k => l.keys.includes(k))) return ok; await this.direct([{ path, data, merge }], 40000); });
+      spare.catch(() => { }); ok.catch(() => { });
+      await Promise.race([ok, spare.catch(() => ok)]);
     },
     async del(path) {
       if (DEMO) { delete demo.data[path]; demo.save(); return; }
@@ -415,7 +435,7 @@ const DB = (() => {
       if (DEMO) { ops.forEach(o => { if (o.del) delete demo.data[o.path]; else demo.data[o.path] = o.merge ? deepMerge(demo.data[o.path] || {}, clone(o.data)) : clone(o.data); }); demo.save(); return; }
       const b = F.fsM.writeBatch(F.db);
       ops.forEach(o => { const r = F.fsM.doc(F.db, o.path); if (o.del) b.delete(r); else b.set(r, encFS(JSON.parse(JSON.stringify(o.data))), { merge: !!o.merge }); });
-      await b.commit();
+      await this.orRest(b.commit(), () => this.direct(ops, 30000));
     },
     async createUnique(path, data) { // 존재하면 'exists' 오류
       if (DEMO) { if (demo.data[path]) throw new Error('exists'); demo.data[path] = clone(data); demo.save(); return; }
@@ -425,9 +445,46 @@ const DB = (() => {
       if (DEMO || !F.storage || this.storageOK === false) return null;
       try {
         const r = F.stM.ref(F.storage, path);
-        await withTimeout(F.stM.uploadBytes(r, blob, { contentType: 'image/png' }), 25000, 'upload-timeout');
+        await withTimeout(F.stM.uploadBytes(r, blob, { contentType: 'image/png' }), 8000, 'upload-timeout');
         const url = await F.stM.getDownloadURL(r); this.storageOK = true; return { url, path };
       } catch (e) { console.warn('Storage 업로드 실패', e); this.storageOK = false; return null; }
+    },
+    /* ---- 대기열을 거치지 않는 직접 저장 (REST). 밀린 전송이 있어도 막히지 않고, 실패 이유를 바로 알 수 있어요 ---- */
+    async rest(url, body, ms = 30000) {
+      const token = await withTimeout(F.auth.currentUser.getIdToken(), 15000, 'token-timeout');
+      const root = `https://firestore.googleapis.com/v1/projects/${FB_CONFIG.projectId}/databases/(default)/documents`;
+      let last;
+      for (let i = 0; i < 3; i++) {
+        const ac = new AbortController(), tm = setTimeout(() => ac.abort(), ms);
+        try {
+          const r = await fetch(root + url, { method: body ? 'POST' : 'GET', headers: { Authorization: 'Bearer ' + token, ...(body ? { 'content-type': 'application/json' } : {}) }, body: body ? JSON.stringify(body) : undefined, signal: ac.signal });
+          if (r.status === 404 && !body) return null;
+          const j = await r.json().catch(() => ({})); if (r.ok) return j;
+          const er = new Error(`${j?.error?.status || 'HTTP'} ${r.status}: ${j?.error?.message || ''}`.slice(0, 300)); er.http = r.status; throw er;
+        } catch (e) { last = e.name === 'AbortError' ? new Error('network-timeout') : e; if (last.http && ![409, 429, 500, 503].includes(last.http)) throw last; } finally { clearTimeout(tm); }
+        await sleep(800 * (i + 1) + Math.random() * 1200);
+      }
+      throw last;
+    },
+    // 8초 안에 답이 없거나 '오프라인'이라고 잘못 판단하면 서버에 직접 물어봐요 (권한 거부는 그대로 알려요)
+    async orRest(main, spare) {
+      let t; const slow = new Promise((_, rej) => { t = setTimeout(() => { this._slow = true; rej(new Error('slow')); }, this._slow ? 1500 : 8000); }); main.catch(() => { });
+      try { return await Promise.race([main, slow]); } catch (e) { if (/permission/i.test(String(e?.code || ''))) throw e; try { return await spare(); } catch (e2) { if (String(e.message) === 'slow' && !e2.http) return withTimeout(main, 20000, 'network-timeout'); throw e2; } } finally { clearTimeout(t); }
+    },
+    async serverList(path) {
+      const out = []; let tok = '';
+      do { const j = await this.rest('/' + path + '?pageSize=100' + (tok ? '&pageToken=' + encodeURIComponent(tok) : '')); (j?.documents || []).forEach(d => out.push({ id: d.name.split('/').pop(), ...decFS(fromREST({ mapValue: { fields: d.fields || {} } })) })); tok = j?.nextPageToken || ''; } while (tok);
+      return out;
+    },
+    async serverGet(path) {
+      if (DEMO) return this.get(path);
+      const j = await this.rest('/' + path); return j ? { id: path.split('/').pop(), ...decFS(fromREST({ mapValue: { fields: j.fields || {} } })) } : null;
+    },
+    async serverHas(path) { if (DEMO) return !!demo.data[path]; return !!(await this.rest('/' + path + '?mask.fieldPaths=kind', null, 12000)); },
+    async direct(ops, ms = 45000) {
+      if (DEMO) return this.batch(ops);
+      const base = `projects/${FB_CONFIG.projectId}/databases/(default)/documents/`;
+      await this.rest(':commit', { writes: ops.map(o => { if (o.del) return { delete: base + o.path }; const d = encFS(JSON.parse(JSON.stringify(o.data))); return { update: { name: base + o.path, fields: toREST(d).mapValue.fields }, ...(o.merge ? { updateMask: { fieldPaths: leafPaths(d) } } : {}) }; }) }, ms);
     },
     errCode(e) { return e?.code || e?.message || String(e); }
   };
@@ -1412,11 +1469,16 @@ function showJoin(prefill = '') {
   $('#jGo').onclick = doJoin; $('#toTeacher').onclick = () => { stopScene(); showTeacherLogin(); };
   $('#jNo').onkeydown = e => { if (e.key === 'Enter') doJoin(); };
 }
+function joinWhy(e) {
+  const c = String(e?.code || '') + ' ' + String(e?.message || e);
+  const t = /too-many-requests|quota/i.test(c) && /auth/i.test(c) ? '한 시간 동안 새로 로그인한 패드가 너무 많아 잠시 막혔어요. 선생님께 이 화면을 보여 주세요.' : /RESOURCE_EXHAUSTED|resource-exhausted|quota/i.test(c) ? '오늘 쓸 수 있는 데이터베이스 사용량을 다 썼어요. 선생님께 이 화면을 보여 주세요.' : /permission/i.test(c) ? '이 패드의 입장이 허락되지 않았어요. 선생님께 이 화면을 보여 주세요.' : '서버에서 답이 오지 않아요. 잠시 뒤 다시 눌러요.';
+  return `${t}<br><span class="tiny muted" style="word-break:break-all">오류 내용: ${esc(c.trim().slice(0, 200))}</span>`;
+}
 async function doJoin() {
   const code = $('#jCode').value.trim(), no = String(parseInt($('#jNo').value.trim() || '0', 10) || ''), msg = $('#jMsg');
-  const lock = lsGet('sci_join_lock', { n: 0, until: 0 });
+  const lock = lsGet('sci_app_lock', { n: 0, until: 0 });
   if (Date.now() < lock.until) { msg.textContent = `잘못된 입력이 많아요. ${Math.ceil((lock.until - Date.now()) / 1000)}초 뒤에 다시 해 보세요.`; return; }
-  const fail = t => { msg.textContent = t; lock.n++; if (lock.n >= 5) { lock.until = Date.now() + 60000; lock.n = 0; } lsSet('sci_join_lock', lock); };
+  const fail = t => { msg.textContent = t; lock.n++; if (lock.n >= 5) { lock.until = Date.now() + 60000; lock.n = 0; } lsSet('sci_app_lock', lock); };
   if (!/^\d{5}$/.test(code)) return fail('학급 코드 5자리를 입력해요.');
   if (!no) return fail('학생 번호를 입력해요.');
   $('#jGo').disabled = true; msg.textContent = '';
@@ -1433,25 +1495,28 @@ async function doJoin() {
       try { await DB.batch([{ path: P.member(classId, no), data: { uid, at: Date.now() } }, { path: P.session(classId, uid), data: { studentNo: no, at: Date.now() } }]); }
       catch (e) { console.warn(e); $('#jGo').disabled = false; return fail('번호를 확인해 주세요. 등록되지 않은 번호이거나 이미 다른 패드에서 쓰고 있는 번호예요.'); }
     }
-    lsSet('sci_join_lock', { n: 0, until: 0 });
-    lsSet('sci_stu', { code, classId, no }); await enterStudent({ code, classId, no });
-  } catch (e) { console.error(e); $('#jGo').disabled = false; msg.textContent = '연결에 문제가 있어요. 와이파이를 확인하고 다시 눌러요.'; }
+    lsSet('sci_app_lock', { n: 0, until: 0 });
+     await enterStudent({ code, classId, no });
+  } catch (e) { console.error(e); $('#jGo').disabled = false; msg.innerHTML = joinWhy(e); }
 }
 async function enterStudent({ code, classId, no }) {
   Object.assign(S, { code, classId, no }); IMG.ctx = { classId, no };
   app().innerHTML = `<div class="join-bg"><div class="card center"><div class="fun" style="font-size:24px">탐구실 문을 여는 중… 🔬</div></div></div>`;
   try {
     const uid = await DB.signIn(); const ses = await DB.get(P.session(classId, uid));
-    if (!ses || ses.studentNo !== no) { localStorage.removeItem('sci_stu'); return showJoin(code); }
+    if (!ses || ses.studentNo !== no) { const mine = lsGet('sci_app_stu'); localStorage.removeItem('sci_app_stu'); showJoin(mine?.classId === classId ? code : ''); const jm = $('#jMsg'); if (jm) jm.textContent = '과학 학급 코드와 내 번호를 입력해요.'; return; }
+    lsSet('sci_app_stu', { code, classId, no });
     DB.set(P.session(classId, uid), { studentNo: no, lastSeen: Date.now() }).catch(() => { });
     const [cls, prog, practice, report, quiz, notes] = await Promise.all([DB.get(P.cls(classId)), DB.get(P.prog(classId, no)), DB.get(P.practice(classId, no)), DB.get(P.report(classId, no)), DB.get(P.quiz(classId, no)), DB.list(P.research(classId, no))]);
     S.cls = cls || {}; S.prog = prog || { done: {} }; S.prog.done = S.prog.done || {}; S.practice = practice || {}; S.report = report; S.quiz = quiz;
+    // 패드에 밀린 옛 저장이 남아 있어도, 서버에 제출된 상태면 제출된 것으로 봐요
+    try { const sv = await withTimeout(DB.serverGet(P.report(classId, no)), 6000); if (sv && ['submitted', 'locked'].includes(sv.status)) S.report = sv; } catch (e) { console.warn(e); }
     S.meta = notes.find(n => n.id === '_meta') || {}; S.notes = notes.filter(n => n.id !== '_meta').sort((a, b) => (a.at || 0) - (b.at || 0));
     // 기기에 남은 보고서가 더 최신이면 복구
     const local = lsGet(`sci_rep_${classId}_${no}`);
     if (local && local.status !== 'submitted' && (!S.report || (local.updatedAt || 0) > (S.report.updatedAt || 0)) && (!S.report || ['draft', 'returned'].includes(S.report.status))) { S.report = { ...(S.report || {}), ...local, status: S.report?.status || 'draft', version: S.report?.version || 0 }; S.recovered = true; }
     updSummary(); showHub();
-  } catch (e) { console.error(e); app().innerHTML = `<div class="join-bg"><div class="card center"><h3>연결에 실패했어요</h3><p class="muted">와이파이를 확인한 뒤 다시 시도해요.</p><button class="btn pri" onclick="location.reload()">다시 시도</button></div></div>`; }
+  } catch (e) { console.error(e); app().innerHTML = `<div class="join-bg"><div class="card center"><h3>연결에 실패했어요</h3><p class="muted">${joinWhy(e)}</p><button class="btn pri" onclick="location.reload()">다시 시도</button></div></div>`; }
 }
 
 /* ---------- 공통 상단 ---------- */
@@ -2146,9 +2211,9 @@ function renderToCanvas(page, scale, exportMode = true) {
   renderPage(c.getContext('2d'), pageCopy, scale); return c;
 }
 async function previewSubmit() {
-  await flushSave(); const pages = ED.rep.pages;
+  await withTimeout(flushSave(), 4000).catch(() => { }); const pages = ED.rep.pages;
   const ids = pages.flatMap(p => p.els.flatMap(e => [e.fileId, e.thumbId])).filter(i => i && !i.startsWith('builtin:'));
-  await IMG.ensure(ids); await waitFonts(pages);
+  await withTimeout(IMG.ensure(ids), 20000).catch(() => { }); await withTimeout(waitFonts(pages), 8000).catch(() => { });
   const ph = pages.reduce((s, p) => s + p.els.filter(e => e.type === 'text' && e.placeholder).length, 0);
   const noCap = pages.reduce((s, p) => s + p.els.filter(e => e.type === 'image' && !e.fileId?.startsWith('builtin:') && !e.caption).length, 0);
   const allText = reportText(ED.rep).join(' ');
@@ -2157,7 +2222,7 @@ async function previewSubmit() {
   const copyMsg = cc.level === 'high' ? `<div class="copy-warn" style="background:#fde2e2;border-color:#d44">🚨 지금 보고서는 예시와 <b>${ccp}%</b> 똑같아요(${esc(cc.title || '')}). 이대로 제출하면 AI가 베낀 것으로 판단해서 수행평가가 <b>'하'</b>로 처리돼요. 예시 글을 지우고 <b>내 말</b>로 다시 써 주세요.</div>` : cc.level === 'mid' ? `<div class="copy-warn">⚠️ 예시와 비슷한 문장이 꽤 있어요(${ccp}%). 예시와 같은 문장은 점수의 근거로 인정되지 않아요. 내 말로 바꿔 써 보세요.</div>` : cc.level === 'low' ? `<div class="copy-warn" style="background:#eaf7ee;border-color:#7cc49a;color:#1d5c34">✅ 예시와 다른 나만의 글이에요. 예시를 베낀 글은 AI가 찾아내서 '하'로 처리하니, 끝까지 내 말로 써요!</div>` : `<div class="copy-warn">${COPY_WARN}</div>`;
   const r = await modal({ title: '👁 보고서 미리보기', wide: true, body: `${copyMsg}<div class="pages-view" id="pv"></div>
     <div class="row mt" style="align-items:flex-start;gap:16px;flex-wrap:wrap"><div class="card flat grow"><b>✅ 스스로 점검해요</b><div class="col mt" style="gap:6px">${checks.map(c => `<div>${c[1] ? '✅' : '⬜'} ${c[0]}</div>`).join('')}</div><div class="tiny muted mt">자동 점검은 참고용이에요. 직접 다시 읽어 보세요.</div></div>
-    <div class="card flat grow"><b>📤 제출하면</b><p class="small" style="line-height:1.7;margin:6px 0 0">각 페이지가 고화질 PNG 이미지로 저장되고 선생님께 전달돼요. 제출 후에는 선생님이 돌려주기 전까지 고칠 수 없어요.</p>${ph ? `<div class="warnbox small mt">아직 바꾸지 않은 회색 안내 글이 ${ph}개 있어요. 안내 글은 제출 이미지에 나오지 않아요.</div>` : ''}${noCap ? `<div class="warnbox small mt">설명이 없는 사진이 ${noCap}장 있어요.</div>` : ''}</div></div>`,
+    <div class="card flat grow"><b>📤 제출하면</b><p class="small" style="line-height:1.7;margin:6px 0 0">보고서가 선생님께 전달돼요. 제출 후에는 선생님이 돌려주기 전까지 고칠 수 없어요.</p>${ph ? `<div class="warnbox small mt">아직 바꾸지 않은 회색 안내 글이 ${ph}개 있어요. 안내 글은 제출 이미지에 나오지 않아요.</div>` : ''}${noCap ? `<div class="warnbox small mt">설명이 없는 사진이 ${noCap}장 있어요.</div>` : ''}</div></div>`,
     actions: [{ label: '더 고칠래요', value: null }, { label: '최종 제출하기 📤', cls: 'pri', value: 'go' }],
     onOpen: bg => { const pv = $('#pv', bg); pages.forEach((p, i) => { const c = renderToCanvas(p, .7); const wrap = document.createElement('div'); wrap.innerHTML = `<div class="tiny muted" style="font-weight:800">${i + 1}쪽</div>`; c.style.height = '480px'; c.style.borderRadius = '8px'; c.style.boxShadow = '0 2px 10px rgba(0,0,0,.15)'; wrap.appendChild(c); pv.appendChild(wrap); }); } });
   if (r !== 'go') return;
@@ -2166,36 +2231,17 @@ async function previewSubmit() {
   doSubmit();
 }
 async function doSubmit() {
-  const bg = document.createElement('div'); bg.className = 'modal-bg'; bg.innerHTML = `<div class="modal" style="max-width:480px"><div class="modal-b center"><div class="fun" style="font-size:26px">📤 보고서를 제출하는 중…</div><p class="muted" id="subMsg">페이지를 이미지로 바꾸고 있어요</p><div class="bar"><i id="subBar" style="width:5%"></i></div><p class="tiny muted mt">창을 닫지 말고 기다려 주세요.</p></div></div>`; document.body.appendChild(bg);
-  const msg = t => $('#subMsg', bg).textContent = t, bar = v => $('#subBar', bg).style.width = v + '%';
+  if (doSubmit.busy) return; doSubmit.busy = true;
+  const bg = document.createElement('div'); bg.className = 'modal-bg'; bg.innerHTML = `<div class="modal" style="max-width:480px"><div class="modal-b center"><div class="fun" style="font-size:26px">📤 보고서를 제출하는 중…</div><p class="muted" id="subMsg">준비 중</p><div class="bar"><i id="subBar" style="width:35%"></i></div></div></div>`; document.body.appendChild(bg);
   try {
-    await flushSave(); const pages = clone(ED.rep.pages), v = (S.report.version || 0) + 1, vid = 'v' + v, out = [];
-    const ids = pages.flatMap(p => p.els.flatMap(e => [e.fileId, e.thumbId])).filter(i => i && !i.startsWith('builtin:'));
-    await IMG.ensure(ids); await waitFonts(pages);
-    for (let i = 0; i < pages.length; i++) {
-      const nn = String(i + 1).padStart(2, '0'); msg(`${i + 1} / ${pages.length}쪽 이미지 만드는 중`); bar(5 + 85 * i / pages.length);
-      const c = renderToCanvas(pages[i], 1.5);
-      const blob = await new Promise(r => c.toBlob(r, 'image/png'));
-      const up = await DB.upload(`classes/${S.classId}/students/${S.no}/reports/${ASSESS_ID}/${vid}/page_${nn}.png`, blob);
-      let data = c.toDataURL('image/jpeg', .85), cw = c.width, chh = c.height;
-      if (data.length > 900000) { const c2 = renderToCanvas(pages[i], 1); data = c2.toDataURL('image/jpeg', .8); cw = c2.width; chh = c2.height; }
-      if (data.length > 900000) { const c3 = renderToCanvas(pages[i], .8); data = c3.toDataURL('image/jpeg', .7); cw = c3.width; chh = c3.height; }
-      const previewId = `${vid}_p${nn}`;
-      await withTimeout(DB.set(`${P.files(S.classId, S.no)}/${previewId}`, { kind: 'page', data, w: cw, h: chh, at: Date.now() }, false), 30000, 'page-timeout');
-      out.push({ n: i + 1, file: `page_${nn}.png`, previewId, url: up?.url || null, storagePath: up?.path || null, orient: pages[i].orient || 'portrait' });
-    }
-    msg('제출 정보를 저장하는 중'); bar(93);
-    const now = Date.now(), ver = { v, at: now, pages: out, pageCount: pages.length, storage: DB.storageOK === true };
-    const ed = JSON.stringify(pages); if (ed.length < 900000) ver.editData = pages;
-    await withTimeout(DB.set(`${P.versions(S.classId, S.no)}/${vid}`, ver, false), 30000);
-    const hist = [...(S.report.history || []), { v, at: now }];
-    await withTimeout(DB.set(P.report(S.classId, S.no), { status: 'submitted', version: v, submittedAt: now, submittedPages: out, history: hist, pages, title: ED.rep.title || '', pageCount: pages.length, updatedAt: now }), 30000);
-    Object.assign(S.report, { status: 'submitted', version: v, submittedAt: now, submittedPages: out, history: hist, pages });
-    localStorage.removeItem(repKey()); bar(100); await updSummary();
-    bg.remove(); cleanupEditor();
-    await modal({ title: '🎉 제출 완료!', body: `<div class="center"><div style="font-size:64px">📤</div><p style="font-size:18px;line-height:1.7">${pages.length}쪽 보고서를 제출했어요.<br>이제 <b>STEP 4 최종 과학 퀴즈</b>로 배운 내용을 확인해요!</p>${DB.mode === 'firebase' && DB.storageOK === false ? '<p class="tiny muted">(이미지는 데이터베이스에 안전하게 저장되었어요)</p>' : ''}</div>`, actions: [{ label: '퀴즈 풀러 가기 ✅', cls: 'pri', value: 'q' }] });
+    if (ED.editingText) commitTextEdit(); if (ED.mode === 'draw') exitDraw(); saveLocal.flush(); saveRemoteLater.cancel(); ED.dirty = false; ED.again = false;
+    const pages = clone(ED.rep.pages);
+    const r = await sendSubmission({ pages, title: ED.rep.title, metaPages: pages.map((p, i) => ({ n: i + 1, orient: p.orient || 'portrait' })), onMsg: t => $('#subMsg', bg).textContent = t });
+    localStorage.removeItem(repKey()); updSummary(); bg.remove(); cleanupEditor();
+    await modal({ title: '🎉 제출 완료!', body: `<div class="center"><div style="font-size:64px">📤</div><p style="font-size:18px;line-height:1.7">${pages.length}쪽 보고서를 제출했어요.<br>이제 <b>STEP 4 최종 과학 퀴즈</b>로 배운 내용을 확인해요!</p>${r.photosLeft ? `<div class="warnbox small">사진 ${r.photosLeft}장이 아직 서버에 올라가지 않았어요. 선생님께 알려 주세요.</div>` : ''}</div>`, actions: [{ label: '퀴즈 풀러 가기 →', cls: 'pri', value: 1 }] });
     showQuiz();
-  } catch (e) { console.error(e); bg.remove(); modal({ title: '제출하지 못했어요', body: `<p style="line-height:1.7">와이파이 연결을 확인하고 다시 제출해 주세요. 작성한 보고서는 안전하게 저장되어 있어요.<br><span class="tiny muted">${esc(e.message || e)}</span></p>`, actions: [{ label: '확인', cls: 'pri', value: 1 }] }); }
+  } catch (e) { console.error(e); bg.remove(); if (ED.rep) ED.dirty = true; modal({ title: '제출하지 못했어요', body: submitFailBody(e), actions: [{ label: '확인', cls: 'pri', value: 1 }] }); }
+  finally { doSubmit.busy = false; }
 }
 function reportText(rep) { // 페이지별로 학생이 입력한 글자 (AI·교사용)
   return (rep.pages || []).map(p => p.els.filter(e => !e.placeholder).map(e => {
@@ -2317,6 +2363,117 @@ function applyCopyRule(res, c) {
 }
 
 if (typeof DEMO !== 'undefined' && DEMO) window.__cc = { copyCheck, reportText, EXAMPLES, TEMPLATES: typeof TEMPLATES !== 'undefined' ? TEMPLATES : [] };
+
+/* =====================================================================
+   가벼운 제출 + 학급 전체 PDF (과학·도덕 공통)
+   제출할 때 쪽 이미지를 올리지 않아요. 선생님 화면이 편집 데이터로 직접 그려요.
+   ===================================================================== */
+const pageImgIds = pages => [...new Set((pages || []).flatMap(p => (p.els || []).flatMap(e => [e.fileId, e.thumbId])).filter(i => i && !i.startsWith('builtin:')))];
+// 보고서에 쓴 사진이 서버에 있는지 확인하고, 없으면 이 패드에 있는 사진을 직접 올려요. 못 올린 장수를 돌려줘요.
+async function pushMissingPhotos(pages, onStep) {
+  const ids = pageImgIds(pages); let left = 0, done = 0;
+  const one = async id => {
+    const path = `${P.files(S.classId, S.no)}/${id}`;
+    try {
+      if (!await DB.serverHas(path)) {
+        const d = await withTimeout(DB.get(path), 6000).catch(() => null);
+        if (d?.data) { const { id: _i, ...body } = d; await DB.direct([{ path, data: body }], 40000); } else left++;
+      }
+    } catch (e) { console.warn('사진 확인 실패', id, e); left++; }
+    onStep && onStep(++done, ids.length);
+  };
+  const q = [...ids]; await Promise.all([0, 1, 2].map(async () => { while (q.length) await one(q.shift()); }));
+  return left;
+}
+// 제출: 작은 기록 하나로 한꺼번에 저장 (전부 되거나, 전부 안 되거나)
+async function sendSubmission({ pages, title, metaPages, extraVer = {}, extraOps = [], onMsg }) {
+  onMsg('서버의 제출 상태를 확인하는 중');
+  const cur = await DB.serverGet(P.report(S.classId, S.no));
+  if (cur && ['submitted', 'locked'].includes(cur.status)) { S.report = { ...(S.report || {}), ...cur }; return { already: true, photosLeft: 0 }; }
+  const photosLeft = await pushMissingPhotos(pages, (a, b) => onMsg(`사진 확인 중 ${a} / ${b}`));
+  onMsg('제출 정보를 저장하는 중');
+  const now = Date.now(), v = Math.max(cur?.version || 0, S.report?.version || 0) + 1, versionId = `v${v}_${now.toString(36)}`;
+  const base = { pages, title: title || '', pageCount: pages.length, updatedAt: now };
+  if (!cur) await DB.direct([{ path: P.report(S.classId, S.no), data: { ...base, status: 'draft' }, merge: true }]);
+  const ver = { v, at: now, pages: metaPages, pageCount: metaPages.length, light: true, ...extraVer };
+  if (new TextEncoder().encode(JSON.stringify(pages)).length < 600000) ver.editData = pages;
+  const rep = { ...base, status: 'submitted', version: v, submittedAt: now, submittedPages: metaPages, history: [...(cur?.history || []), { v, at: now }], versionId };
+  await DB.direct([...extraOps, { path: `${P.versions(S.classId, S.no)}/${versionId}`, data: ver }, { path: P.report(S.classId, S.no), data: rep, merge: true }]);
+  S.report = { ...(S.report || {}), ...rep };
+  return { already: false, photosLeft };
+}
+function submitFailBody(e) {
+  const c = String(e?.message || e);
+  const why = /timeout|network|Failed to fetch|Load failed/i.test(c) ? '서버까지 전송이 되지 않았어요. 잠시 뒤 [최종 제출]을 다시 눌러 주세요.' : /PERMISSION|permission|403/.test(c) ? '서버가 이 패드의 제출을 허락하지 않았어요. 이 화면을 선생님께 보여 주세요.' : /RESOURCE_EXHAUSTED|429/.test(c) ? '오늘 쓸 수 있는 데이터베이스 사용량을 다 썼어요. 이 화면을 선생님께 보여 주세요.' : '제출하지 못했어요. 이 화면을 선생님께 보여 주세요.';
+  return `<p style="line-height:1.7">${why}<br>선생님은 제출하지 않은 보고서도 볼 수 있으니 걱정하지 않아도 돼요.</p><div class="warnbox small" style="word-break:break-all">오류 내용: ${esc(c)}</div>`;
+}
+
+/* ---------- 선생님: 편집 데이터로 쪽 그리기 ---------- */
+async function drawPages(no, pages, scale = 1.4, q = .82) {
+  IMG.ctx = { classId: T.cid, no }; const ids = pageImgIds(pages);
+  await withTimeout(IMG.ensure(ids), 60000).catch(() => { }); await waitFonts(pages);
+  const missing = ids.filter(i => !IMG.cache.has(i)).length; const out = [];
+  for (const p of pages) { const c = renderToCanvas(p, scale); out.push({ src: c.toDataURL('image/jpeg', q), land: p.orient === 'landscape' }); c.width = c.height = 1; await sleep(0); }
+  return { out, missing, ids };
+}
+async function pageImages(no, pagesMeta, ver = null) {
+  const meta = pagesMeta || [];
+  const imgs = await Promise.all(meta.map(p => p.previewId ? DB.get(`${P.files(T.cid, no)}/${p.previewId}`).then(d => d?.data || null).catch(() => null) : null));
+  if (meta.length && imgs.every(Boolean)) return imgs;
+  const pages = await savedPages(no, ver); return (await drawPages(no, pages, 1.5, .85)).out.map(o => o.src);
+}
+async function studentPDF(no, ver = null, silent = false) {
+  try {
+    await loadScript(LIBS.jspdf); const pages = await savedPages(no, ver); if (!pages.length) { if (!silent) toast('저장된 보고서가 없어요', 'err'); return false; }
+    const { out } = await drawPages(no, pages); const doc = pdfStart(); out.forEach(o => pdfPage(doc, o)); pdfSave(doc, `${T.cls.name}_${no}번${sName(no) ? '_' + sName(no) : ''}_보고서.pdf`); return true;
+  } catch (e) { console.error(e); if (!silent) toast('PDF를 만들지 못했어요: ' + e.message, 'err'); return false; }
+}
+function pdfStart() { const d = new window.jspdf.jsPDF({ orientation: 'p', unit: 'mm', format: 'a4' }); d.deletePage(1); return d; }
+function pdfPage(doc, o) { doc.addPage('a4', o.land ? 'l' : 'p'); doc.addImage(o.src, 'JPEG', 0, 0, o.land ? 297 : 210, o.land ? 210 : 297); }
+function pdfSave(doc, name) { downloadBlob(doc.output('blob'), name.replace(/[\\/:*?"<>|]/g, ' ')); }
+function stampPage(src, land, label) { // 쪽 맨 아래 가장자리에 작게 번호 표시
+  return loadImg(src).then(im => { const c = document.createElement('canvas'); c.width = im.width; c.height = im.height; const x = c.getContext('2d'); x.drawImage(im, 0, 0); const s = im.width / (land ? 1123 : 794); x.font = `700 ${11 * s}px Pretendard, "Malgun Gothic", sans-serif`; const w = x.measureText(label).width + 14 * s; x.fillStyle = 'rgba(255,255,255,.88)'; x.fillRect(im.width - w - 4 * s, im.height - 19 * s, w, 16 * s); x.fillStyle = '#444'; x.textBaseline = 'middle'; x.fillText(label, im.width - w + 3 * s, im.height - 10.5 * s); const out = c.toDataURL('image/jpeg', .85); c.width = c.height = 1; return out; });
+}
+function tocPage(rows) {
+  const W0 = 794, H0 = 1123, k = 2, c = document.createElement('canvas'); c.width = W0 * k; c.height = H0 * k; const x = c.getContext('2d'); x.scale(k, k); x.fillStyle = '#fff'; x.fillRect(0, 0, W0, H0); x.textBaseline = 'middle';
+  const t = (s, px, py, size, bold, col = '#222') => { x.font = `${bold ? 700 : 400} ${size}px Pretendard, "Malgun Gothic", sans-serif`; x.fillStyle = col; x.fillText(s, px, py); };
+  t(`${T.cls.name} 보고서 모음`, 60, 70, 30, true); t(`${new Date().toLocaleString('ko-KR')}까지 저장된 내용 · 번호순`, 60, 106, 14, false, '#666');
+  const top = 150, rh = Math.min(30, (H0 - top - 60) / (rows.length + 1)), cols = [70, 150, 300, 450, 540]; x.fillStyle = '#eef1f5'; x.fillRect(55, top - rh / 2, W0 - 110, rh);
+  ['번호', '이름', '상태', '쪽수', '이 파일의 쪽'].forEach((s, i) => t(s, cols[i], top, 14, true));
+  rows.forEach((r, i) => { const y = top + rh * (i + 1); const col = r.pages ? '#222' : '#999'; [`${r.no}번`, r.name || '', r.state, r.pages ? r.pages + '쪽' : '-', r.pages ? `${r.start}쪽부터` : '-'].forEach((s, j) => t(s, cols[j], y, 14, j === 0, col)); if (r.note) t(r.note, 640, y, 11, false, '#b33'); x.strokeStyle = '#ddd'; x.beginPath(); x.moveTo(55, y + rh / 2); x.lineTo(W0 - 55, y + rh / 2); x.stroke(); });
+  return { src: c.toDataURL('image/jpeg', .9), land: false };
+}
+async function classPDF() {
+  const bg = document.createElement('div'); bg.className = 'modal-bg'; bg.innerHTML = '<div class="modal" style="max-width:480px"><div class="modal-b center"><b style="font-size:20px">📚 학급 PDF를 만드는 중…</b><p class="muted" id="cpM">준비 중</p><div class="bar"><i id="cpB" style="width:2%"></i></div><p class="tiny muted mt">학생 수에 따라 몇 분 걸릴 수 있어요. 이 창을 닫지 마세요.</p></div></div>'; document.body.appendChild(bg);
+  try {
+    await loadScript(LIBS.jspdf); await loadClass();
+    const nos = T.roster.map(r => r.id).sort((a, b) => +a - +b), rows = [], packs = [], fails = [];
+    let at = 2; // 1쪽은 목록
+    for (let i = 0; i < nos.length; i++) {
+      const no = nos[i]; $('#cpM', bg).textContent = `${no}번 (${i + 1} / ${nos.length})`; $('#cpB', bg).style.width = 2 + 90 * i / nos.length + '%';
+      const row = { no, name: sName(no), state: '시작 안 함', pages: 0, start: 0 };
+      try {
+        const rep = await DB.get(P.report(T.cid, no)); const pages = await savedPages(no);
+        if (pages.length) {
+          row.state = { submitted: '제출 완료', locked: '제출 완료', returned: '다시 고치는 중' }[rep?.status] || '작성 중';
+          const { out, missing, ids } = await drawPages(no, pages);
+          for (let k = 0; k < out.length; k++) out[k].src = await stampPage(out[k].src, out[k].land, `${no}번 · ${k + 1}/${out.length} · ${row.state}`);
+          row.pages = out.length; row.start = at; at += out.length; if (missing) row.note = `사진 ${missing}장 없음`; packs.push({ no, out });
+          ids.forEach(id => { IMG.cache.delete(id); IMG.loading.delete(id); });
+        }
+      } catch (e) { console.error(no, e); row.state = '불러오기 오류'; fails.push(`${no}번: ${e.message || e}`); }
+      rows.push(row);
+    }
+    if (!packs.length) { bg.remove(); return modal({ title: '저장된 보고서가 없어요', body: `<p>${fails.map(esc).join('<br>') || '아직 아무도 보고서를 시작하지 않았어요.'}</p>`, actions: [{ label: '확인', value: 1 }] }); }
+    $('#cpM', bg).textContent = '파일로 묶는 중'; $('#cpB', bg).style.width = '95%'; await sleep(30);
+    const doc = pdfStart(); pdfPage(doc, tocPage(rows)); doc.outline.add(null, 'List', { pageNumber: 1 });
+    packs.forEach(p => { p.out.forEach((o, k) => { pdfPage(doc, o); if (!k) doc.outline.add(null, `No. ${p.no}`, { pageNumber: doc.getNumberOfPages() }); o.src = null; }); });
+    const d = new Date(), z = n => String(n).padStart(2, '0'); pdfSave(doc, `${T.cls.name}_보고서모음_${z(d.getMonth() + 1)}${z(d.getDate())}_${z(d.getHours())}${z(d.getMinutes())}.pdf`);
+    bg.remove(); const cnt = s => rows.filter(r => r.state === s).length, noPic = rows.filter(r => r.note);
+    modal({ title: '📚 학급 PDF를 저장했어요', body: `<p style="line-height:1.8">제출 완료 <b>${cnt('제출 완료')}</b>명 · 작성 중 <b>${cnt('작성 중') + cnt('다시 고치는 중')}</b>명 · 시작 안 함 <b>${cnt('시작 안 함')}</b>명<br>모두 ${at - 1}쪽이에요.</p>${noPic.length ? `<div class="warnbox small">사진이 아직 학생 패드에서 올라오지 않은 보고서: ${noPic.map(r => `${r.no}번(${r.note})`).join(', ')}</div>` : ''}${fails.length ? `<div class="warnbox small mt">불러오지 못한 학생: ${fails.map(esc).join('<br>')}</div>` : ''}`, actions: [{ label: '확인', cls: 'pri', value: 1 }] });
+  } catch (e) { console.error(e); bg.remove(); modal({ title: 'PDF를 만들지 못했어요', body: `<div class="warnbox small">${esc(e.message || e)}</div>`, actions: [{ label: '확인', value: 1 }] }); }
+}
+async function savedPages(no, ver = null) { return ver?.editData || (await DB.get(P.report(T.cid, no)))?.pages || []; }
 
 /* =====================================================================
    STEP 4 최종 과학 퀴즈 (보고서 제출 후)
@@ -2560,33 +2717,22 @@ async function tDetail() {
   const body = $('#dBody');
   try { await ({ report: dReport, learn: dLearn, quiz: dQuiz, ai: dAI, grade: dGrade, comment: dComment })[T.dtab](body, no); if (['report', 'ai', 'grade'].includes(T.dtab)) { const rep = await DB.get(P.report(T.cid, no)); if (rep && T.cur === no) body.insertAdjacentHTML('afterbegin', `<div class="row" style="margin-bottom:10px;gap:8px">${copyBadge(copyCheck(reportText(rep).join(' ')))}<span class="tiny muted">예시 8종과 문장 겹침을 자동 계산한 참고 자료예요. 최종 판단은 선생님이 해요.</span></div>`); } } catch (e) { console.error(e); body.innerHTML = `<div class="warnbox">불러오기 오류: ${esc(e.message)}</div>`; }
 }
-async function pageImages(no, pagesMeta) { return Promise.all((pagesMeta || []).map(p => DB.get(`${P.files(T.cid, no)}/${p.previewId}`).then(d => d?.data || null).catch(() => null))); }
 async function dReport(body, no) {
   const rep = await DB.get(P.report(T.cid, no)); if (!rep) { body.innerHTML = '<div class="card flat muted">아직 보고서를 시작하지 않았어요.</div>'; return; }
   const sub = rep.submittedPages?.length && ['submitted', 'locked', 'returned'].includes(rep.status) || rep.version > 0;
-  const vers = sub ? (await DB.list(P.versions(T.cid, no)).catch(() => [])).sort((a, b) => a.v - b.v) : [];
+  const vers = sub ? (await DB.list(P.versions(T.cid, no)).catch(() => [])).sort((a, b) => (a.v - b.v) || ((a.at || 0) - (b.at || 0))) : [];
   const ver = vers[vers.length - 1];
   body.innerHTML = `<div class="row wrap" style="margin-bottom:12px"><span class="chip ${rep.status === 'submitted' ? 'leaf' : 'sun'}">${{ draft: '작성 중', submitted: '제출 완료', returned: '돌려줌(재작성 중)', locked: '확정' }[rep.status] || rep.status}</span><span class="small muted">제출 ${rep.version || 0}회 · 최근 제출 ${fmtTime(rep.submittedAt)} · 마지막 수정 ${fmtTime(rep.updatedAt)}</span><div class="grow"></div>
-    ${sub ? '<button class="btn sm" id="pdfBtn">📄 PDF 다운로드</button>' : ''}<button class="btn sm" id="liveBtn">✏️ 편집 데이터로 보기</button>${rep.status === 'submitted' ? '<button class="btn sm coral" id="retBtn">↩ 돌려주기 (다시 고치게)</button>' : ''}</div>
+    <button class="btn sm" id="pdfBtn">📄 PDF 다운로드</button><button class="btn sm" id="liveBtn">✏️ 현재 저장된 내용 보기</button>${rep.status === 'submitted' ? '<button class="btn sm coral" id="retBtn">↩ 돌려주기 (다시 고치게)</button>' : ''}</div>
     ${vers.length > 1 ? `<div class="small muted" style="margin-bottom:8px">제출 이력: ${vers.map(v => `<button class="btn xs" data-ver="${v.id}">${v.v}회차 ${fmtTime(v.at)}</button>`).join(' ')}</div>` : ''}
     <div class="pages-view" id="pv">${sub ? '<p class="muted">이미지를 불러오는 중…</p>' : '<p class="muted">제출 전이에요. 아래는 현재 작성 중인 화면이에요.</p>'}</div>`;
-  const showVer = async v => { const imgs = await pageImages(no, v.pages); $('#pv').innerHTML = imgs.map((src, k) => src ? `<div><div class="tiny muted" style="font-weight:800">${k + 1}쪽 ${v.pages[k].url ? `<a href="${v.pages[k].url}" target="_blank">PNG 원본</a>` : ''}</div><img src="${src}" data-zoom="${k}"></div>` : `<div class="warnbox">${k + 1}쪽 이미지를 불러오지 못했어요</div>`).join(''); $$('[data-zoom]').forEach(im => im.onclick = () => modal({ title: `${sLabel(no)} · ${+im.dataset.zoom + 1}쪽`, wide: true, body: `<img src="${im.src}" style="width:100%">`, actions: [{ label: '이미지 저장', value: 's' }, { label: '닫기', cls: 'pri', value: null }] }).then(r => { if (r === 's') { const a = document.createElement('a'); a.href = im.src; a.download = `${T.cls.name}_${no}번_page_${String(+im.dataset.zoom + 1).padStart(2, '0')}.jpg`; a.click(); } })); return imgs; };
+  const showVer = async v => { const imgs = await pageImages(no, v.pages, v); $('#pv').innerHTML = imgs.map((src, k) => src ? `<div><div class="tiny muted" style="font-weight:800">${k + 1}쪽 ${v.pages[k].url ? `<a href="${v.pages[k].url}" target="_blank">PNG 원본</a>` : ''}</div><img src="${src}" data-zoom="${k}"></div>` : `<div class="warnbox">${k + 1}쪽 이미지를 불러오지 못했어요</div>`).join(''); $$('[data-zoom]').forEach(im => im.onclick = () => modal({ title: `${sLabel(no)} · ${+im.dataset.zoom + 1}쪽`, wide: true, body: `<img src="${im.src}" style="width:100%">`, actions: [{ label: '이미지 저장', value: 's' }, { label: '닫기', cls: 'pri', value: null }] }).then(r => { if (r === 's') { const a = document.createElement('a'); a.href = im.src; a.download = `${T.cls.name}_${no}번_page_${String(+im.dataset.zoom + 1).padStart(2, '0')}.jpg`; a.click(); } })); return imgs; };
   const renderLive = async pages => { IMG.ctx = { classId: T.cid, no }; await IMG.ensure(pages.flatMap(p => p.els.flatMap(e => [e.fileId, e.thumbId])).filter(i => i && !i.startsWith('builtin:'))); $('#pv').innerHTML = ''; pages.forEach((p, k) => { const c = renderToCanvas(p, .7, false); c.style.height = '520px'; c.style.borderRadius = '8px'; c.style.boxShadow = '0 2px 10px rgba(0,0,0,.15)'; const w = document.createElement('div'); w.innerHTML = `<div class="tiny muted" style="font-weight:800">${k + 1}쪽 (편집 데이터)</div>`; w.appendChild(c); $('#pv').appendChild(w); }); };
   if (sub && ver) await showVer(ver); else await renderLive(rep.pages || []);
   $$('[data-ver]').forEach(b => b.onclick = () => showVer(vers.find(v => v.id === b.dataset.ver)));
   $('#liveBtn').onclick = () => renderLive(rep.pages || []);
   const pb = $('#pdfBtn'); if (pb) pb.onclick = async () => { pb.disabled = true; await studentPDF(no, ver); pb.disabled = false; };
   const rb = $('#retBtn'); if (rb) rb.onclick = async () => { if (!await confirmBox('보고서 돌려주기', `${sLabel(no)} 학생이 보고서를 다시 고칠 수 있게 할까요? 이전 제출본은 이력으로 남아요.`, '돌려주기')) return; await DB.set(P.report(T.cid, no), { status: 'returned', returnedAt: Date.now() }); await DB.set(P.stu(T.cid, no), { reportStatus: 'returned' }); T.stus[no] = { ...(T.stus[no] || {}), reportStatus: 'returned' }; toast('돌려주었어요', 'ok'); tDetail(); };
-}
-async function studentPDF(no, ver = null, silent = false) {
-  try {
-    if (!ver) { const vs = (await DB.list(P.versions(T.cid, no))).sort((a, b) => a.v - b.v); ver = vs[vs.length - 1]; }
-    if (!ver) { if (!silent) toast('제출한 보고서가 없어요', 'err'); return false; }
-    await loadScript(LIBS.jspdf); const imgs = await pageImages(no, ver.pages);
-    const { jsPDF } = window.jspdf; let doc = null;
-    imgs.forEach((src, k) => { if (!src) return; const L = ver.pages[k].orient === 'landscape'; if (!doc) doc = new jsPDF({ orientation: L ? 'l' : 'p', unit: 'mm', format: 'a4' }); else doc.addPage('a4', L ? 'l' : 'p'); doc.addImage(src, 'JPEG', 0, 0, L ? 297 : 210, L ? 210 : 297); });
-    if (!doc) throw new Error('이미지 없음'); doc.save(`${T.cls.name}_${no}번${sName(no) ? '_' + sName(no) : ''}_보고서.pdf`); return true;
-  } catch (e) { console.error(e); if (!silent) toast('PDF를 만들지 못했어요: ' + e.message, 'err'); return false; }
 }
 async function dLearn(body, no) {
   const [prog, prac, notes] = await Promise.all([DB.get(P.prog(T.cid, no)), DB.get(P.practice(T.cid, no)), DB.list(P.research(T.cid, no))]);
@@ -2839,12 +2985,13 @@ async function tQuizManage() {
 /* ---------- 내보내기 ---------- */
 function tExport() {
   $('.t-main').innerHTML = `<div class="t-head"><h1>⬇️ 내보내기</h1></div><div class="cards" style="grid-template-columns:repeat(auto-fill,minmax(280px,1fr))">
-    ${[['all', '📦 학급 전체 자료 (엑셀 한 파일)', '명단·학습·퀴즈·AI 분석·채점·종합의견을 시트별로'], ['roster', '👥 전체 학생 명단', 'CSV'], ['quiz', '❓ 전체 퀴즈 결과', '학생 × 문항 엑셀'], ['ai', '🤖 학생별 AI 분석 결과', '점수 제안·근거·잘한 점·보완할 점'], ['grade', '✍️ 학생별 최종 채점 결과', '13점 항목별 점수와 성취 수준'], ['comment', '📝 학기말 종합의견', '번호순 엑셀'], ['pdf', '📄 학생별 보고서 PDF', '제출한 학생 모두 각각 PDF로 저장'], ['learn', '📘 학습 진행·조사 기록', '챕터별 진도와 조사 기록']].map(([k, t, d]) => `<button class="card" data-ex="${k}" style="text-align:left"><b style="font-size:17px">${t}</b><div class="small muted mt">${d}</div></button>`).join('')}</div>
+    ${[['classpdf', '📚 학급 전체 보고서 PDF (파일 하나)', '번호순 · 제출한 것과 작성 중인 것 모두 포함'], ['all', '📦 학급 전체 자료 (엑셀 한 파일)', '명단·학습·퀴즈·AI 분석·채점·종합의견을 시트별로'], ['roster', '👥 전체 학생 명단', 'CSV'], ['quiz', '❓ 전체 퀴즈 결과', '학생 × 문항 엑셀'], ['ai', '🤖 학생별 AI 분석 결과', '점수 제안·근거·잘한 점·보완할 점'], ['grade', '✍️ 학생별 최종 채점 결과', '13점 항목별 점수와 성취 수준'], ['comment', '📝 학기말 종합의견', '번호순 엑셀'], ['pdf', '📄 학생별 보고서 PDF', '학생마다 파일 하나씩 (작성 중 포함)'], ['learn', '📘 학습 진행·조사 기록', '챕터별 진도와 조사 기록']].map(([k, t, d]) => `<button class="card" data-ex="${k}" style="text-align:left"><b style="font-size:17px">${t}</b><div class="small muted mt">${d}</div></button>`).join('')}</div>
     <p class="small muted mt">한글이 깨지지 않도록 CSV는 UTF-8(BOM)로, 엑셀은 .xlsx로 저장해요. 보고서 원본 PNG는 학생별 상세 → 제출 보고서에서 페이지별로 내려받을 수 있어요.</p>`;
   $$('[data-ex]').forEach(b => b.onclick = async () => { b.disabled = true; try { await doExport(b.dataset.ex); } catch (e) { console.error(e); toast('내보내기 오류: ' + e.message, 'err'); } b.disabled = false; });
 }
 async function gatherQuiz() { const qs = await loadQuiz(); const res = await Promise.all(T.roster.map(r => DB.get(P.quiz(T.cid, r.id)).catch(() => null))); return { qs, res }; }
 async function doExport(k) {
+  if (k === 'classpdf') return classPDF();
   const nm = T.cls.name, nos = T.roster.map(r => r.id);
   const sheets = {
     roster: () => ({ name: '학생명단', rows: [['번호', '이름', '패드 등록', '학습 진행률(%)', '조사 기록', '보고서 상태', '제출 일시', '쪽수'], ...nos.map(no => { const s = T.stus[no] || {}; return [+no, sName(no), T.members[no] ? 'O' : '', s.learnPct || 0, s.researchCount || 0, s.reportStatus || '', s.submittedAt ? new Date(s.submittedAt).toLocaleString() : '', s.pageCount || '']; })] }),
@@ -2861,7 +3008,7 @@ async function doExport(k) {
   if (k === 'quiz') return downloadXLSX([await quizSheet()], `${nm}_퀴즈결과.xlsx`);
   if (k === 'learn') return downloadXLSX(await learnSheets(), `${nm}_학습조사기록.xlsx`);
   if (k === 'all') return downloadXLSX([sheets.roster(), ...(await learnSheets()), await quizSheet(), sheets.ai(), sheets.grade(), sheets.comment()], `${nm}_학급전체자료.xlsx`);
-  if (k === 'pdf') { const subs = nos.filter(no => (T.stus[no]?.version || 0) > 0); if (!subs.length) return toast('제출한 학생이 없어요'); toast(`${subs.length}명의 PDF를 차례로 저장해요`); let ok = 0; for (const no of subs) { if (await studentPDF(no, null, true)) ok++; await sleep(400); } toast(`PDF ${ok}개 저장`, 'ok'); }
+  if (k === 'pdf') { const subs = nos; toast(`${subs.length}명의 PDF를 차례로 저장해요`); let ok = 0; for (const no of subs) { if (await studentPDF(no, null, true)) ok++; await sleep(400); } toast(`PDF ${ok}개 저장`, 'ok'); }
 }
 
 /* ---------- 설정 ---------- */
@@ -2898,7 +3045,7 @@ function tSettings() {
   catch (e) { console.error(e); app().innerHTML = `<div class="join-bg"><div class="card center" style="max-width:520px"><h3>서버에 연결하지 못했어요</h3><p class="muted" style="line-height:1.6">인터넷 연결을 확인해 주세요. 학교 인터넷이 firebase·gstatic 주소를 막고 있을 수도 있어요.</p><button class="btn pri" onclick="location.reload()">다시 시도</button></div></div>`; return; }
   if (DEMO) document.body.insertAdjacentHTML('beforeend', '<div style="position:fixed;left:10px;bottom:8px;z-index:9;background:#7b61ff;color:#fff;font-size:12px;font-weight:800;padding:4px 10px;border-radius:99px">데모 모드 · 이 기기에만 저장</div>');
   if (QS.has('teacher')) return teacherBoot();
-  const st = lsGet('sci_stu'); if (st?.classId && (!QS.get('code') || QS.get('code') === st.code)) return enterStudent(st);
+  const st = (lsGet('sci_app_stu') || lsGet('sci_stu')); if (st?.classId && (!QS.get('code') || QS.get('code') === st.code)) return enterStudent(st);
   showJoin(QS.get('code') || '');
 })();
 </script>
