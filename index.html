@@ -1474,6 +1474,8 @@ function joinWhy(e) {
   const t = /too-many-requests|quota/i.test(c) && /auth/i.test(c) ? '한 시간 동안 새로 로그인한 패드가 너무 많아 잠시 막혔어요. 선생님께 이 화면을 보여 주세요.' : /RESOURCE_EXHAUSTED|resource-exhausted|quota/i.test(c) ? '오늘 쓸 수 있는 데이터베이스 사용량을 다 썼어요. 선생님께 이 화면을 보여 주세요.' : /permission/i.test(c) ? '이 패드의 입장이 허락되지 않았어요. 선생님께 이 화면을 보여 주세요.' : '서버에서 답이 오지 않아요. 잠시 뒤 다시 눌러요.';
   return `${t}<br><span class="tiny muted" style="word-break:break-all">오류 내용: ${esc(c.trim().slice(0, 200))}</span>`;
 }
+// 등록 여부는 패드에 남은 기록이 아니라 서버에 직접 물어봐요
+async function realSession(classId, uid) { return DB.serverGet(P.session(classId, uid)); }
 async function doJoin() {
   const code = $('#jCode').value.trim(), no = String(parseInt($('#jNo').value.trim() || '0', 10) || ''), msg = $('#jMsg');
   const lock = lsGet('sci_app_lock', { n: 0, until: 0 });
@@ -1488,12 +1490,12 @@ async function doJoin() {
     if (!cc) { $('#jGo').disabled = false; return fail('학급 코드를 찾을 수 없어요. 다시 확인해요.'); }
     if (cc.joinOpen === false) { $('#jGo').disabled = false; return fail('지금은 입장이 닫혀 있어요. 선생님께 말해요.'); }
     const classId = cc.classId;
-    let ses = null; try { ses = await DB.get(P.session(classId, uid)); } catch (e) { }
+    let ses = await realSession(classId, uid);
     if (ses && ses.studentNo !== no) { $('#jGo').disabled = false; return fail(`이 패드는 이미 ${ses.studentNo}번으로 등록되어 있어요. 번호를 바꾸려면 선생님께 말해요.`); }
     if (!ses) {
       if (DB.mode === 'demo') { const r = await DB.get(`${P.roster(classId)}/${no}`); const m = await DB.get(P.member(classId, no)); if (!r || (m && m.uid !== uid)) { $('#jGo').disabled = false; return fail('번호를 확인해 주세요. 이미 다른 패드에서 쓰고 있다면 선생님께 말해요.'); } }
-      try { await DB.batch([{ path: P.member(classId, no), data: { uid, at: Date.now() } }, { path: P.session(classId, uid), data: { studentNo: no, at: Date.now() } }]); }
-      catch (e) { console.warn(e); $('#jGo').disabled = false; return fail('번호를 확인해 주세요. 등록되지 않은 번호이거나 이미 다른 패드에서 쓰고 있는 번호예요.'); }
+      try { await DB.direct([{ path: P.member(classId, no), data: { uid, at: Date.now() } }, { path: P.session(classId, uid), data: { studentNo: no, at: Date.now() } }]); }
+      catch (e) { console.warn(e); $('#jGo').disabled = false; if (e.http !== 403) throw e; return fail(`${no}번은 다른 패드에 등록되어 있거나 명단에 없는 번호예요. 선생님께 "${no}번 패드 초기화"를 부탁해요.`); }
     }
     lsSet('sci_app_lock', { n: 0, until: 0 });
      await enterStudent({ code, classId, no });
@@ -1503,10 +1505,10 @@ async function enterStudent({ code, classId, no }) {
   Object.assign(S, { code, classId, no }); IMG.ctx = { classId, no };
   app().innerHTML = `<div class="join-bg"><div class="card center"><div class="fun" style="font-size:24px">탐구실 문을 여는 중… 🔬</div></div></div>`;
   try {
-    const uid = await DB.signIn(); const ses = await DB.get(P.session(classId, uid));
-    if (!ses || ses.studentNo !== no) { const mine = lsGet('sci_app_stu'); localStorage.removeItem('sci_app_stu'); showJoin(mine?.classId === classId ? code : ''); const jm = $('#jMsg'); if (jm) jm.textContent = '과학 학급 코드와 내 번호를 입력해요.'; return; }
+    const uid = await DB.signIn(); const ses = await realSession(classId, uid);
+    if (!ses || ses.studentNo !== no) { const mine = lsGet('sci_app_stu'); localStorage.removeItem('sci_app_stu'); showJoin(mine?.classId === classId ? code : ''); const jm = $('#jMsg'); if (jm) jm.textContent = mine?.classId === classId ? '내 번호를 한 번 더 입력하면 들어갈 수 있어요. 쓴 글은 그대로 있어요.' : '과학 학급 코드와 내 번호를 입력해요.'; return; }
     lsSet('sci_app_stu', { code, classId, no });
-    DB.set(P.session(classId, uid), { studentNo: no, lastSeen: Date.now() }).catch(() => { });
+    DB.direct([{ path: P.session(classId, uid), data: { studentNo: no, lastSeen: Date.now() }, merge: true }]).catch(() => { });
     const [cls, prog, practice, report, quiz, notes] = await Promise.all([DB.get(P.cls(classId)), DB.get(P.prog(classId, no)), DB.get(P.practice(classId, no)), DB.get(P.report(classId, no)), DB.get(P.quiz(classId, no)), DB.list(P.research(classId, no))]);
     S.cls = cls || {}; S.prog = prog || { done: {} }; S.prog.done = S.prog.done || {}; S.practice = practice || {}; S.report = report; S.quiz = quiz;
     // 패드에 밀린 옛 저장이 남아 있어도, 서버에 제출된 상태면 제출된 것으로 봐요
