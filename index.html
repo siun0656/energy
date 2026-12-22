@@ -2093,16 +2093,17 @@ function showGuide() {
     actions: [{ label: '예시 보러 가기', value: 'ex' }, { label: '닫기', cls: 'pri', value: null }] }).then(v => { if (v === 'ex') showExamples(); });
 }
 function showExamples() {
-  modal({ title: '🖼️ 보고서 예시 8종 — 구성을 참고해요', wide: true, body: `<p class="muted" style="margin-top:0">예시를 그대로 베끼지 말고 <b>구성과 표현 방법</b>을 참고해요. 눌러서 자세히 볼 수 있어요.</p><div class="ex-grid">${EXAMPLES.map(x => `<button class="ex-card" data-x="${x.id}"><canvas data-exc="${x.id}"></canvas><b>${x.title}</b><span class="chip tiny" style="background:${x.color}22;color:${x.color};align-self:flex-start">${x.style}</span></button>`).join('')}</div>`, actions: [{ label: '닫기', value: null }],
+  modal({ title: '🖼️ 보고서 예시 8종 — 구성을 참고해요', wide: true, body: `<div class="copy-warn">${COPY_WARN}</div><p class="muted" style="margin-top:0">눌러서 자세히 보고, 자세히 보기에서 쪽을 누르면 <b>크게 확대</b>할 수 있어요.</p><div class="ex-grid">${EXAMPLES.map(x => `<button class="ex-card" data-x="${x.id}"><canvas data-exc="${x.id}"></canvas><b>${x.title}</b><span class="chip tiny" style="background:${x.color}22;color:${x.color};align-self:flex-start">${x.style}</span></button>`).join('')}</div>`, actions: [{ label: '닫기', value: null }],
     onOpen: (bg, close) => { $$('canvas[data-exc]', bg).forEach(cv => drawThumb(cv, EXAMPLES.find(x => x.id === cv.dataset.exc).pages()[0], 220)); $$('[data-x]', bg).forEach(b => b.onclick = () => { close(); showExample(b.dataset.x); }); } });
 }
 function showExample(id) {
   const x = EXAMPLES.find(e => e.id === id), pages = x.pages();
-  modal({ title: `${x.title} · ${x.style}`, wide: true, body: `<div class="row" style="align-items:flex-start;gap:18px;flex-wrap:wrap"><div class="pages-view" style="flex:1.6;min-width:320px">${pages.map((p, i) => `<div style="flex:none;width:${p.orient === 'landscape' ? 460 : 330}px"><div class="tiny muted" style="font-weight:800">${i + 1}쪽</div><canvas data-pg="${i}"></canvas></div>`).join('')}</div>
+  modal({ title: `${x.title} · ${x.style}`, wide: true, body: `<div class="row" style="align-items:flex-start;gap:18px;flex-wrap:wrap"><div class="pages-view" style="flex:1.6;min-width:320px">${pages.map((p, i) => `<div class="ex-zoomable" data-zoom="${i}" style="flex:none;width:${p.orient === 'landscape' ? 460 : 330}px"><div class="tiny muted" style="font-weight:800">${i + 1}쪽 · 눌러서 크게 보기</div><canvas data-pg="${i}"></canvas></div>`).join('')}</div>
     <div style="flex:1;min-width:260px" class="col"><div class="ccard"><b>📐 페이지 구성</b><div class="t">${x.desc}</div></div><div class="ccard"><b>🖼️ 사진 설명 작성 사례</b><div class="t">${x.tips.photo}</div></div><div class="ccard"><b>📊 탐구 결과 정리 사례</b><div class="t">${x.tips.result}</div></div><div class="ccard"><b>💭 자신의 생각 표현 사례</b><div class="t">${x.tips.think}</div></div>
-    <div class="warnbox small">✋ 예시의 글을 그대로 쓰면 안 돼요. "구성만 가져오기"를 누르면 글은 비우고 배치만 내 보고서에 추가돼요.</div></div></div>`,
-    actions: [{ label: '목록으로', value: 'back' }, ...(ED.rep && !ED.ro ? [{ label: '구성만 가져오기', cls: 'pri', value: 'use' }] : [])],
-    onOpen: bg => $$('canvas[data-pg]', bg).forEach(cv => drawThumb(cv, pages[+cv.dataset.pg], 460)) }).then(v => {
+    <div class="copy-warn">${COPY_WARN}</div><div class="warnbox small">"구성만 가져오기"를 누르면 글은 비우고 배치만 내 보고서에 추가돼요.</div></div></div>`,
+    actions: [{ label: '목록으로', value: 'back' }, { label: '🔍 크게 보기', value: 'zoom' }, ...(ED.rep && !ED.ro ? [{ label: '구성만 가져오기', cls: 'pri', value: 'use' }] : [])],
+    onOpen: (bg, close) => { $$('canvas[data-pg]', bg).forEach(cv => drawThumb(cv, pages[+cv.dataset.pg], 460)); $$('[data-zoom]', bg).forEach(d => d.onclick = () => zoomPages(pages, +d.dataset.zoom, `${x.title} · 예시`)); } }).then(v => {
+    if (v === 'zoom') { zoomPages(pages, 0, `${x.title} · 예시`); return showExample(id); }
     if (v === 'back') showExamples();
     if (v === 'use') { pushHist(); const ps = structureOnly(x.pages()); ED.rep.pages.splice(ED.pi + 1, 0, ...ps); ED.pi++; ED.sel = null; afterChange(true); toast(`${ps.length}쪽의 구성을 추가했어요. 내 글로 채워요!`, 'ok'); }
   });
@@ -2150,12 +2151,15 @@ async function previewSubmit() {
   const noCap = pages.reduce((s, p) => s + p.els.filter(e => e.type === 'image' && !e.fileId?.startsWith('builtin:') && !e.caption).length, 0);
   const allText = reportText(ED.rep).join(' ');
   const checks = [['제목이 있어요', !!(ED.rep.title || pages[0]?.els.some(e => e.type === 'text' && !e.placeholder && e.size >= 28))], ['재생에너지의 종류와 특징을 썼어요', /(태양|풍력|바람|수력|지열|바이오|해양|조력|파력)/.test(allText)], ['지속가능한 이용이 중요한 이유를 썼어요', /(지속|미래|온난화|고갈|환경|오염)/.test(allText)], ['에너지 이용 방법을 썼어요', /(절약|아끼|끄기|끈다|대중교통|자전거|효율|플러그|단열)/.test(allText)], ['사진에 설명을 달았어요', noCap === 0], ['출처를 적었어요', /출처/.test(allText) || pages.some(p => p.els.some(e => e.source))], ['나의 생각을 썼어요', /(생각|제안|하고 싶|좋겠)/.test(allText)]];
-  const r = await modal({ title: '👁 보고서 미리보기', wide: true, body: `<div class="pages-view" id="pv"></div>
+  const cc = copyCheck(allText); const ccp = Math.round(Math.max(cc.ratio || 0, cc.any || 0) * 100);
+  const copyMsg = cc.level === 'high' ? `<div class="copy-warn" style="background:#fde2e2;border-color:#d44">🚨 지금 보고서는 예시와 <b>${ccp}%</b> 똑같아요(${esc(cc.title || '')}). 이대로 제출하면 AI가 베낀 것으로 판단해서 수행평가가 <b>'하'</b>로 처리돼요. 예시 글을 지우고 <b>내 말</b>로 다시 써 주세요.</div>` : cc.level === 'mid' ? `<div class="copy-warn">⚠️ 예시와 비슷한 문장이 꽤 있어요(${ccp}%). 예시와 같은 문장은 점수의 근거로 인정되지 않아요. 내 말로 바꿔 써 보세요.</div>` : cc.level === 'low' ? `<div class="copy-warn" style="background:#eaf7ee;border-color:#7cc49a;color:#1d5c34">✅ 예시와 다른 나만의 글이에요. 예시를 베낀 글은 AI가 찾아내서 '하'로 처리하니, 끝까지 내 말로 써요!</div>` : `<div class="copy-warn">${COPY_WARN}</div>`;
+  const r = await modal({ title: '👁 보고서 미리보기', wide: true, body: `${copyMsg}<div class="pages-view" id="pv"></div>
     <div class="row mt" style="align-items:flex-start;gap:16px;flex-wrap:wrap"><div class="card flat grow"><b>✅ 스스로 점검해요</b><div class="col mt" style="gap:6px">${checks.map(c => `<div>${c[1] ? '✅' : '⬜'} ${c[0]}</div>`).join('')}</div><div class="tiny muted mt">자동 점검은 참고용이에요. 직접 다시 읽어 보세요.</div></div>
     <div class="card flat grow"><b>📤 제출하면</b><p class="small" style="line-height:1.7;margin:6px 0 0">각 페이지가 고화질 PNG 이미지로 저장되고 선생님께 전달돼요. 제출 후에는 선생님이 돌려주기 전까지 고칠 수 없어요.</p>${ph ? `<div class="warnbox small mt">아직 바꾸지 않은 회색 안내 글이 ${ph}개 있어요. 안내 글은 제출 이미지에 나오지 않아요.</div>` : ''}${noCap ? `<div class="warnbox small mt">설명이 없는 사진이 ${noCap}장 있어요.</div>` : ''}</div></div>`,
     actions: [{ label: '더 고칠래요', value: null }, { label: '최종 제출하기 📤', cls: 'pri', value: 'go' }],
     onOpen: bg => { const pv = $('#pv', bg); pages.forEach((p, i) => { const c = renderToCanvas(p, .7); const wrap = document.createElement('div'); wrap.innerHTML = `<div class="tiny muted" style="font-weight:800">${i + 1}쪽</div>`; c.style.height = '480px'; c.style.borderRadius = '8px'; c.style.boxShadow = '0 2px 10px rgba(0,0,0,.15)'; wrap.appendChild(c); pv.appendChild(wrap); }); } });
   if (r !== 'go') return;
+  if (cc.level === 'high' && !await confirmBox('🚨 예시를 베낀 것 같아요', `예시와 ${ccp}% 똑같아요. 이대로 제출하면 AI 분석에서 베낀 보고서로 판단되어 수행평가가 \'하\'로 처리돼요. 정말 이대로 제출할까요?`, '그래도 제출', 'coral')) return;
   if (!await confirmBox('최종 제출', `${pages.length}쪽 보고서를 제출할까요?`, '제출하기')) return;
   doSubmit();
 }
@@ -2198,6 +2202,119 @@ function reportText(rep) { // 페이지별로 학생이 입력한 글자 (AI·�
     if (e.type === 'video') return `[영상 링크] ${e.title} (${e.url}) 학생 설명: ${e.desc || '없음'}`; if (e.type === 'draw') return '[직접 그린 그림]'; if (e.type === 'illust') return `[스티커: ${(ILLUST_LIST.find(x => x[0] === e.name) || [, e.name])[1]}]`; return '';
   }).filter(s => s && s.trim()).join('\n'));
 }
+
+/* =====================================================================
+   예시 크게 보기 + 예시 베끼기 확인 (과학·도덕 공통)
+   ===================================================================== */
+const COPY_WARN = '⚠️ 예시를 그대로 베껴서 제출하면 AI가 예시와 하나하나 비교해서 찾아내요. 베낀 보고서는 수행평가에서 <b>\'하\'</b>로 처리돼요. 구성만 참고하고, 글은 꼭 <b>내 말</b>로 써요!';
+(function zoomCSS() {
+  if (document.getElementById('zoomCSS')) return;
+  const st = document.createElement('style'); st.id = 'zoomCSS';
+  st.textContent = `.zv{position:fixed;inset:0;z-index:9999;background:rgba(18,16,26,.94);display:flex;flex-direction:column;color:#fff;font-family:inherit}
+  .zv-top{display:flex;align-items:center;gap:8px;padding:10px 14px;flex-wrap:wrap}
+  .zv-top b{font-size:18px}.zv-top .sp{flex:1}
+  .zv-btn{border:0;border-radius:12px;background:rgba(255,255,255,.14);color:#fff;font-weight:800;font-size:17px;padding:10px 14px;min-width:46px;cursor:pointer;font-family:inherit}
+  .zv-btn:active{transform:scale(.96)}.zv-btn.x{background:#e05a5a}
+  .zv-warn{margin:0 14px 8px;padding:9px 14px;border-radius:12px;background:#ffe9a8;color:#5a3b00;font-size:14px;font-weight:700;line-height:1.5}
+  .zv-area{flex:1;overflow:auto;-webkit-overflow-scrolling:touch;touch-action:pan-x pan-y;display:grid;place-items:center;padding:12px}
+  .zv-area canvas{background:#fff;border-radius:6px;box-shadow:0 6px 30px rgba(0,0,0,.5);display:block}
+  .zv-nav{position:absolute;top:50%;transform:translateY(-50%);width:54px;height:80px;border:0;border-radius:14px;background:rgba(255,255,255,.18);color:#fff;font-size:30px;font-weight:900;cursor:pointer}
+  .zv-nav.l{left:10px}.zv-nav.r{right:10px}.zv-nav:disabled{opacity:.2}
+  .zv-dots{display:flex;gap:6px;justify-content:center;padding:8px}.zv-dots i{width:9px;height:9px;border-radius:50%;background:rgba(255,255,255,.3)}.zv-dots i.on{background:#ffd76a}
+  .ex-zoomable{cursor:zoom-in;position:relative}.ex-zoomable::after{content:'🔍 크게';position:absolute;right:6px;top:22px;background:rgba(0,0,0,.6);color:#fff;font-size:12px;font-weight:800;padding:3px 8px;border-radius:99px}
+  .copy-warn{background:#fff3cd;border:2px solid #e8b931;color:#6a4500;border-radius:14px;padding:10px 14px;font-weight:700;font-size:14px;line-height:1.55;margin-bottom:10px}`;
+  document.head.appendChild(st);
+})();
+function zoomPages(pages, start = 0, title = '') {
+  let i = start, z = 1; const el = document.createElement('div'); el.className = 'zv';
+  el.innerHTML = `<div class="zv-top"><b>🔍 ${esc(title)}</b><span class="sp"></span><span id="zvPg" style="font-weight:800"></span><button class="zv-btn" id="zvOut">－</button><span id="zvZ" style="min-width:56px;text-align:center;font-weight:800"></span><button class="zv-btn" id="zvIn">＋</button><button class="zv-btn" id="zvFit">화면 맞춤</button><button class="zv-btn x" id="zvX">✕ 닫기</button></div>
+    <div class="zv-warn">${COPY_WARN}</div><div class="zv-area" id="zvA"><canvas id="zvC"></canvas></div>${pages.length > 1 ? `<button class="zv-nav l" id="zvP">‹</button><button class="zv-nav r" id="zvN">›</button>` : ''}<div class="zv-dots">${pages.map((_, k) => `<i data-k="${k}"></i>`).join('')}</div>`;
+  document.body.appendChild(el);
+  const cv = $('#zvC', el), area = $('#zvA', el);
+  const draw = () => {
+    const p = pages[i], { w, h } = pageSize(p), aw = area.clientWidth - 24, ah = area.clientHeight - 24;
+    const fit = Math.min(aw / w, ah / h), s = fit * z; let d = Math.min(2, devicePixelRatio || 1);
+    while (w * s * d * h * s * d > 15e6 && d > .6) d -= .2;
+    cv.width = Math.round(w * s * d); cv.height = Math.round(h * s * d); cv.style.width = Math.round(w * s) + 'px'; cv.style.height = Math.round(h * s) + 'px';
+    const ctx = cv.getContext('2d'); renderPage(ctx, p, s * d);
+    $('#zvPg', el).textContent = `${i + 1} / ${pages.length}쪽`; $('#zvZ', el).textContent = Math.round(z * 100) + '%';
+    $$('.zv-dots i', el).forEach((d2, k) => d2.classList.toggle('on', k === i));
+    const P = $('#zvP', el), N = $('#zvN', el); if (P) P.disabled = i === 0; if (N) N.disabled = i === pages.length - 1;
+    area.style.placeItems = z > 1 ? 'start' : 'center';
+  };
+  const redraw = () => { draw(); setTimeout(draw, 350); setTimeout(draw, 1200); }; // 사진이 늦게 불러와져도 다시 그려요
+  const setZ = (nz, cx, cy) => {
+    const old = z; z = clamp(Math.round(nz * 100) / 100, 1, 4); if (z === old) return;
+    const fx = (area.scrollLeft + (cx ?? area.clientWidth / 2)) / Math.max(1, area.scrollWidth), fy = (area.scrollTop + (cy ?? area.clientHeight / 2)) / Math.max(1, area.scrollHeight);
+    draw(); area.scrollLeft = fx * area.scrollWidth - (cx ?? area.clientWidth / 2); area.scrollTop = fy * area.scrollHeight - (cy ?? area.clientHeight / 2);
+  };
+  const go2 = k => { if (k < 0 || k >= pages.length) return; i = k; z = 1; area.scrollTo(0, 0); redraw(); };
+  const close = () => { el.remove(); removeEventListener('keydown', key); removeEventListener('resize', draw); };
+  const key = e => { if (e.key === 'Escape') close(); if (e.key === 'ArrowRight') go2(i + 1); if (e.key === 'ArrowLeft') go2(i - 1); if (e.key === '+' || e.key === '=') setZ(z + .5); if (e.key === '-') setZ(z - .5); };
+  addEventListener('keydown', key); addEventListener('resize', draw);
+  $('#zvX', el).onclick = close; $('#zvIn', el).onclick = () => setZ(z + .5); $('#zvOut', el).onclick = () => setZ(z - .5); $('#zvFit', el).onclick = () => { z = 1; draw(); };
+  const P = $('#zvP', el), N = $('#zvN', el); if (P) P.onclick = () => go2(i - 1); if (N) N.onclick = () => go2(i + 1);
+  $$('.zv-dots i', el).forEach(d2 => d2.onclick = () => go2(+d2.dataset.k));
+  // 두 번 탭하면 2배, 다시 두 번 탭하면 원래대로 / 두 손가락으로 벌리면 확대
+  let lastTap = 0, pinch = null;
+  cv.addEventListener('click', e => { const now = Date.now(); if (now - lastTap < 350) { const r = area.getBoundingClientRect(); setZ(z > 1 ? 1 : 2, e.clientX - r.left, e.clientY - r.top); lastTap = 0; } else lastTap = now; });
+  area.addEventListener('touchstart', e => { if (e.touches.length === 2) { const [a, b] = e.touches; pinch = { d: Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY), z }; } }, { passive: true });
+  area.addEventListener('touchmove', e => { if (pinch && e.touches.length === 2) { e.preventDefault(); const [a, b] = e.touches; const d = Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY); const r = area.getBoundingClientRect(); setZ(pinch.z * d / pinch.d, (a.clientX + b.clientX) / 2 - r.left, (a.clientY + b.clientY) / 2 - r.top); } }, { passive: false });
+  area.addEventListener('touchend', () => { pinch = null; });
+  area.addEventListener('wheel', e => { if (e.ctrlKey || e.metaKey) { e.preventDefault(); const r = area.getBoundingClientRect(); setZ(z * (e.deltaY < 0 ? 1.15 : 1 / 1.15), e.clientX - r.left, e.clientY - r.top); } }, { passive: false });
+  redraw();
+}
+
+/* ---------- 예시와 얼마나 같은지 확인 ---------- */
+// 띄어쓰기·문장부호를 빼고 8글자씩 잘라, 학생 글 조각 중 예시에 똑같이 있는 비율을 계산해요.
+function copyNorm(s) { return String(s || '').replace(/\[[^\]]*\]/g, '').replace(/https?:\S+/g, '').replace(/[\s.,!?·~…'"“”‘’()\-:;/|]+/g, ''); }
+function copyGrams(s, k = 8) { const g = new Set(); for (let i = 0; i + k <= s.length; i++) g.add(s.slice(i, i + k)); return g; }
+let COPY_SRC = null, COPY_COMMON = null;
+// 모든 학생 보고서에 똑같이 들어가는 제목·안내 글(템플릿, 자동 생성 쪽, 여러 예시에 공통인 문장)은 비교에서 빼요.
+function copyCommon() {
+  if (COPY_COMMON) return COPY_COMMON;
+  const common = new Set(), add = t => copyGrams(copyNorm(t)).forEach(g => common.add(g));
+  try { (typeof TEMPLATES !== 'undefined' ? TEMPLATES : []).forEach(t => add(reportText({ pages: t.pages() }).join(''))); } catch (e) { }
+  // 학습실 내용과 고를 수 있는 보기(실천 행동 목록 등)도 모두가 쓰는 말이라 빼요
+  try { const vals = o => o && typeof o === 'object' ? Object.values(o).flatMap(vals) : typeof o === 'string' ? [o] : []; vals([CHAPTERS, ENERGIES, ENERGY_META, GUIDE_STEPS, COMPARES, TOPICS]).forEach(t => add(t)); } catch (e) { }
+  try { if (typeof autoPages === 'function') add(reportText({ pages: autoPages({}, {}, { sign: '' }) }).join('')); } catch (e) { }
+  const cnt = new Map(); copySourcesRaw().forEach(src => src.grams.forEach(g => cnt.set(g, (cnt.get(g) || 0) + 1)));
+  cnt.forEach((n, g) => { if (n >= 3) common.add(g); });
+  return COPY_COMMON = common;
+}
+function copySourcesRaw() {
+  if (COPY_SRC) return COPY_SRC;
+  COPY_SRC = EXAMPLES.map(x => { let pages = []; try { pages = x.pages(); } catch (e) { } const t = copyNorm(reportText({ pages }).join('')); return { id: x.id, title: x.title, grams: copyGrams(t) }; });
+  if (typeof COPY_EXTRA !== 'undefined') COPY_EXTRA.forEach(e => COPY_SRC.push({ id: e.id, title: e.title, grams: copyGrams(copyNorm(e.text)) }));
+  return COPY_SRC;
+}
+function copyCheck(text) {
+  const common = copyCommon(), S = new Set([...copyGrams(copyNorm(text))].filter(g => !common.has(g)));
+  if (S.size < 25) return { ratio: 0, any: 0, len: S.size, level: 'none' }; // 직접 쓴 글이 너무 적으면 판단하지 않아요
+  let best = { ratio: 0 }; const all = new Set();
+  copySourcesRaw().forEach(src => { let n = 0; S.forEach(g => { if (src.grams.has(g)) { n++; all.add(g); } }); const r = n / S.size; if (r > best.ratio) best = { ratio: r, id: src.id, title: src.title }; });
+  best.ratio = Math.round(best.ratio * 100) / 100; best.any = Math.round(all.size / S.size * 100) / 100; best.len = S.size;
+  const m = Math.max(best.ratio, best.any); best.level = m >= 0.5 ? 'high' : m >= 0.35 ? 'mid' : 'low';
+  return best;
+}
+function copyBadge(c) {
+  if (!c || c.level === 'none') return '<span class="chip gray">예시 비교: 글이 적어 확인 불가</span>';
+  const p = Math.round(Math.max(c.ratio, c.any) * 100);
+  return c.level === 'high' ? `<span class="chip" style="background:#fde2e2;color:#a33">🚨 예시 베끼기 의심 ${p}% (${esc(c.title || '')})</span>` : c.level === 'mid' ? `<span class="chip sun">⚠️ 예시와 일부 비슷 ${p}%</span>` : `<span class="chip leaf">✅ 예시와 다름 ${p}%</span>`;
+}
+const COPY_AI_RULE = p => `[예시 베끼기 검사 — 자동 계산]
+학생 글과 제공된 예시 보고서의 문장 겹침: ${p.pct}% (가장 비슷한 예시: ${p.title || '-'})
+규칙: 겹침이 50% 이상이면 예시를 베낀 것으로 보고 성취 수준을 "하"로 제안하며, 베낀 부분은 학생의 이해 근거로 인정하지 않습니다. 35~49%이면 예시와 같은 문장은 근거에서 빼고, needsTeacherCheck에 "예시와 일부 비슷함"을 적습니다.`;
+function applyCopyRule(res, c) {
+  if (!c || c.level === 'none') return res;
+  const p = Math.round(Math.max(c.ratio, c.any) * 100); res.copyCheck = { pct: p, title: c.title || '', level: c.level };
+  res.needsTeacherCheck = res.needsTeacherCheck || [];
+  if (c.level === 'high') { res.level = '하'; res.levelReason = `예시와 글이 ${p}% 겹쳐 예시를 베낀 것으로 보여요(${c.title || ''}). ` + (res.levelReason || ''); res.needsTeacherCheck.unshift(`🚨 예시 베끼기 의심 ${p}% — 교사 확인 필요`); }
+  else if (c.level === 'mid') res.needsTeacherCheck.unshift(`⚠️ 예시와 일부 비슷함 ${p}%`);
+  return res;
+}
+
+if (typeof DEMO !== 'undefined' && DEMO) window.__cc = { copyCheck, reportText, EXAMPLES, TEMPLATES: typeof TEMPLATES !== 'undefined' ? TEMPLATES : [] };
 
 /* =====================================================================
    STEP 4 최종 과학 퀴즈 (보고서 제출 후)
@@ -2439,7 +2556,7 @@ async function tDetail() {
   $('#dPrev').onclick = () => { T.cur = prev; tDetail(); }; $('#dNext').onclick = () => { T.cur = next; tDetail(); }; $('#dSel').onchange = e => { T.cur = e.target.value; tDetail(); };
   $$('[data-dt]').forEach(b => b.onclick = () => { T.dtab = b.dataset.dt; tDetail(); });
   const body = $('#dBody');
-  try { await ({ report: dReport, learn: dLearn, quiz: dQuiz, ai: dAI, grade: dGrade, comment: dComment })[T.dtab](body, no); } catch (e) { console.error(e); body.innerHTML = `<div class="warnbox">불러오기 오류: ${esc(e.message)}</div>`; }
+  try { await ({ report: dReport, learn: dLearn, quiz: dQuiz, ai: dAI, grade: dGrade, comment: dComment })[T.dtab](body, no); if (['report', 'ai', 'grade'].includes(T.dtab)) { const rep = await DB.get(P.report(T.cid, no)); if (rep && T.cur === no) body.insertAdjacentHTML('afterbegin', `<div class="row" style="margin-bottom:10px;gap:8px">${copyBadge(copyCheck(reportText(rep).join(' ')))}<span class="tiny muted">예시 8종과 문장 겹침을 자동 계산한 참고 자료예요. 최종 판단은 선생님이 해요.</span></div>`); } } catch (e) { console.error(e); body.innerHTML = `<div class="warnbox">불러오기 오류: ${esc(e.message)}</div>`; }
 }
 async function pageImages(no, pagesMeta) { return Promise.all((pagesMeta || []).map(p => DB.get(`${P.files(T.cid, no)}/${p.previewId}`).then(d => d?.data || null).catch(() => null))); }
 async function dReport(body, no) {
@@ -2546,8 +2663,9 @@ async function runAI(no) {
   const [quiz, qs, notes] = await Promise.all([DB.get(P.quiz(T.cid, no)), loadQuiz(), DB.list(P.research(T.cid, no)).then(l => l.filter(n => n.id !== '_meta'))]);
   const imgs = (await pageImages(no, rep.submittedPages)).filter(Boolean);
   if (!imgs.length) throw new Error('제출 이미지를 불러오지 못했어요');
-  const raw = await AI.call({ system: AI_SYSTEM, text: aiPrompt({ rep, quiz, qs, rec: T.records[no], notes }), images: imgs });
-  const res = cleanAI(raw); const c = AI.cfg();
+  const cc = copyCheck(reportText(rep).join(' ')); const ccp = { pct: Math.round(Math.max(cc.ratio || 0, cc.any || 0) * 100), title: cc.title };
+  const raw = await AI.call({ system: AI_SYSTEM, text: aiPrompt({ rep, quiz, qs, rec: T.records[no], notes }) + '\n\n' + COPY_AI_RULE(ccp), images: imgs });
+  const res = applyCopyRule(cleanAI(raw), cc); const c = AI.cfg();
   const doc = { status: 'done', result: res, total: res.total, level: res.level, at: Date.now(), model: `${c.provider}:${c.model || AI.defaultModel(c.provider)}`, teacherChecked: false, version: rep.version };
   await DB.set(`${P.ai(T.cid)}/${no}`, doc, false); T.ai[no] = doc; return doc;
 }
