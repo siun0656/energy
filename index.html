@@ -425,7 +425,7 @@ const DB = (() => {
       if (DEMO || !F.storage || this.storageOK === false) return null;
       try {
         const r = F.stM.ref(F.storage, path);
-        await withTimeout(F.stM.uploadBytes(r, blob, { contentType: 'image/png' }), 25000, 'upload-timeout');
+        await withTimeout(F.stM.uploadBytes(r, blob, { contentType: 'image/png' }), 8000, 'upload-timeout');
         const url = await F.stM.getDownloadURL(r); this.storageOK = true; return { url, path };
       } catch (e) { console.warn('Storage 업로드 실패', e); this.storageOK = false; return null; }
     },
@@ -2148,7 +2148,7 @@ function renderToCanvas(page, scale, exportMode = true) {
 async function previewSubmit() {
   await flushSave(); const pages = ED.rep.pages;
   const ids = pages.flatMap(p => p.els.flatMap(e => [e.fileId, e.thumbId])).filter(i => i && !i.startsWith('builtin:'));
-  await IMG.ensure(ids); await waitFonts(pages);
+  await withTimeout(IMG.ensure(ids), 20000).catch(() => { }); await withTimeout(waitFonts(pages), 8000).catch(() => { });
   const ph = pages.reduce((s, p) => s + p.els.filter(e => e.type === 'text' && e.placeholder).length, 0);
   const noCap = pages.reduce((s, p) => s + p.els.filter(e => e.type === 'image' && !e.fileId?.startsWith('builtin:') && !e.caption).length, 0);
   const allText = reportText(ED.rep).join(' ');
@@ -2169,33 +2169,33 @@ async function doSubmit() {
   const bg = document.createElement('div'); bg.className = 'modal-bg'; bg.innerHTML = `<div class="modal" style="max-width:480px"><div class="modal-b center"><div class="fun" style="font-size:26px">📤 보고서를 제출하는 중…</div><p class="muted" id="subMsg">페이지를 이미지로 바꾸고 있어요</p><div class="bar"><i id="subBar" style="width:5%"></i></div><p class="tiny muted mt">창을 닫지 말고 기다려 주세요.</p></div></div>`; document.body.appendChild(bg);
   const msg = t => $('#subMsg', bg).textContent = t, bar = v => $('#subBar', bg).style.width = v + '%';
   try {
-    await flushSave(); const pages = clone(ED.rep.pages), v = (S.report.version || 0) + 1, vid = 'v' + v, out = [];
+    await flushSave(); const pages = clone(ED.rep.pages), v = (S.report.version || 0) + 1, vid = 'v' + v, att = Date.now().toString(36), out = [];
     const ids = pages.flatMap(p => p.els.flatMap(e => [e.fileId, e.thumbId])).filter(i => i && !i.startsWith('builtin:'));
-    await IMG.ensure(ids); await waitFonts(pages);
+    await withTimeout(IMG.ensure(ids), 20000).catch(() => { }); await withTimeout(waitFonts(pages), 8000).catch(() => { });
     for (let i = 0; i < pages.length; i++) {
       const nn = String(i + 1).padStart(2, '0'); msg(`${i + 1} / ${pages.length}쪽 이미지 만드는 중`); bar(5 + 85 * i / pages.length);
-      const c = renderToCanvas(pages[i], 1.5);
+      const c = renderToCanvas(pages[i], 1.25);
       const blob = await new Promise(r => c.toBlob(r, 'image/png'));
       const up = await DB.upload(`classes/${S.classId}/students/${S.no}/reports/${ASSESS_ID}/${vid}/page_${nn}.png`, blob);
-      let data = c.toDataURL('image/jpeg', .85), cw = c.width, chh = c.height;
-      if (data.length > 900000) { const c2 = renderToCanvas(pages[i], 1); data = c2.toDataURL('image/jpeg', .8); cw = c2.width; chh = c2.height; }
-      if (data.length > 900000) { const c3 = renderToCanvas(pages[i], .8); data = c3.toDataURL('image/jpeg', .7); cw = c3.width; chh = c3.height; }
-      const previewId = `${vid}_p${nn}`;
-      await withTimeout(DB.set(`${P.files(S.classId, S.no)}/${previewId}`, { kind: 'page', data, w: cw, h: chh, at: Date.now() }, false), 30000, 'page-timeout');
+      let data = c.toDataURL('image/jpeg', .8), cw = c.width, chh = c.height;
+      if (data.length > 550000) { const c2 = renderToCanvas(pages[i], 1); data = c2.toDataURL('image/jpeg', .8); cw = c2.width; chh = c2.height; }
+      if (data.length > 550000) { const c3 = renderToCanvas(pages[i], .8); data = c3.toDataURL('image/jpeg', .7); cw = c3.width; chh = c3.height; }
+      const previewId = `${vid}_${att}_p${nn}`; // 제출할 때마다 새 이름 (중간에 끊긴 제출이 다음 제출을 막지 않게)
+      await withTimeout(DB.set(`${P.files(S.classId, S.no)}/${previewId}`, { kind: 'page', data, w: cw, h: chh, at: Date.now() }, false), 90000, 'page-timeout');
       out.push({ n: i + 1, file: `page_${nn}.png`, previewId, url: up?.url || null, storagePath: up?.path || null, orient: pages[i].orient || 'portrait' });
     }
     msg('제출 정보를 저장하는 중'); bar(93);
     const now = Date.now(), ver = { v, at: now, pages: out, pageCount: pages.length, storage: DB.storageOK === true };
     const ed = JSON.stringify(pages); if (ed.length < 900000) ver.editData = pages;
-    await withTimeout(DB.set(`${P.versions(S.classId, S.no)}/${vid}`, ver, false), 30000);
+    await withTimeout(DB.set(`${P.versions(S.classId, S.no)}/${vid}_${att}`, ver, false), 60000, 'version-timeout');
     const hist = [...(S.report.history || []), { v, at: now }];
-    await withTimeout(DB.set(P.report(S.classId, S.no), { status: 'submitted', version: v, submittedAt: now, submittedPages: out, history: hist, pages, title: ED.rep.title || '', pageCount: pages.length, updatedAt: now }), 30000);
+    await withTimeout(DB.set(P.report(S.classId, S.no), { status: 'submitted', version: v, submittedAt: now, submittedPages: out, history: hist, pages, title: ED.rep.title || '', pageCount: pages.length, updatedAt: now, versionId: `${vid}_${att}` }), 60000, 'report-timeout');
     Object.assign(S.report, { status: 'submitted', version: v, submittedAt: now, submittedPages: out, history: hist, pages });
     localStorage.removeItem(repKey()); bar(100); await updSummary();
     bg.remove(); cleanupEditor();
     await modal({ title: '🎉 제출 완료!', body: `<div class="center"><div style="font-size:64px">📤</div><p style="font-size:18px;line-height:1.7">${pages.length}쪽 보고서를 제출했어요.<br>이제 <b>STEP 4 최종 과학 퀴즈</b>로 배운 내용을 확인해요!</p>${DB.mode === 'firebase' && DB.storageOK === false ? '<p class="tiny muted">(이미지는 데이터베이스에 안전하게 저장되었어요)</p>' : ''}</div>`, actions: [{ label: '퀴즈 풀러 가기 ✅', cls: 'pri', value: 'q' }] });
     showQuiz();
-  } catch (e) { console.error(e); bg.remove(); modal({ title: '제출하지 못했어요', body: `<p style="line-height:1.7">와이파이 연결을 확인하고 다시 제출해 주세요. 작성한 보고서는 안전하게 저장되어 있어요.<br><span class="tiny muted">${esc(e.message || e)}</span></p>`, actions: [{ label: '확인', cls: 'pri', value: 1 }] }); }
+  } catch (e) { console.error(e); bg.remove(); modal({ title: '제출하지 못했어요', body: `<p style="line-height:1.7">${/timeout/.test(String(e.message)) ? '많은 친구가 동시에 제출해서 시간이 오래 걸렸어요. <b>10초쯤 기다렸다가 [최종 제출]을 다시 눌러 주세요.</b>' : /permission|insufficient/i.test(String(e.message)) ? '제출 권한을 확인하지 못했어요. 선생님께 알려 주세요.' : '잠시 뒤 [최종 제출]을 다시 눌러 주세요.'} 작성한 내용은 안전하게 저장되어 있어요.<br><span class="tiny muted">${esc(e.message || e)}</span></p>`, actions: [{ label: '확인', cls: 'pri', value: 1 }] }); }
 }
 function reportText(rep) { // 페이지별로 학생이 입력한 글자 (AI·교사용)
   return (rep.pages || []).map(p => p.els.filter(e => !e.placeholder).map(e => {
@@ -2564,7 +2564,7 @@ async function pageImages(no, pagesMeta) { return Promise.all((pagesMeta || []).
 async function dReport(body, no) {
   const rep = await DB.get(P.report(T.cid, no)); if (!rep) { body.innerHTML = '<div class="card flat muted">아직 보고서를 시작하지 않았어요.</div>'; return; }
   const sub = rep.submittedPages?.length && ['submitted', 'locked', 'returned'].includes(rep.status) || rep.version > 0;
-  const vers = sub ? (await DB.list(P.versions(T.cid, no)).catch(() => [])).sort((a, b) => a.v - b.v) : [];
+  const vers = sub ? (await DB.list(P.versions(T.cid, no)).catch(() => [])).sort((a, b) => (a.v - b.v) || ((a.at || 0) - (b.at || 0))) : [];
   const ver = vers[vers.length - 1];
   body.innerHTML = `<div class="row wrap" style="margin-bottom:12px"><span class="chip ${rep.status === 'submitted' ? 'leaf' : 'sun'}">${{ draft: '작성 중', submitted: '제출 완료', returned: '돌려줌(재작성 중)', locked: '확정' }[rep.status] || rep.status}</span><span class="small muted">제출 ${rep.version || 0}회 · 최근 제출 ${fmtTime(rep.submittedAt)} · 마지막 수정 ${fmtTime(rep.updatedAt)}</span><div class="grow"></div>
     ${sub ? '<button class="btn sm" id="pdfBtn">📄 PDF 다운로드</button>' : ''}<button class="btn sm" id="liveBtn">✏️ 편집 데이터로 보기</button>${rep.status === 'submitted' ? '<button class="btn sm coral" id="retBtn">↩ 돌려주기 (다시 고치게)</button>' : ''}</div>
@@ -2580,7 +2580,7 @@ async function dReport(body, no) {
 }
 async function studentPDF(no, ver = null, silent = false) {
   try {
-    if (!ver) { const vs = (await DB.list(P.versions(T.cid, no))).sort((a, b) => a.v - b.v); ver = vs[vs.length - 1]; }
+    if (!ver) { const vs = (await DB.list(P.versions(T.cid, no))).sort((a, b) => (a.v - b.v) || ((a.at || 0) - (b.at || 0))); ver = vs[vs.length - 1]; }
     if (!ver) { if (!silent) toast('제출한 보고서가 없어요', 'err'); return false; }
     await loadScript(LIBS.jspdf); const imgs = await pageImages(no, ver.pages);
     const { jsPDF } = window.jspdf; let doc = null;
